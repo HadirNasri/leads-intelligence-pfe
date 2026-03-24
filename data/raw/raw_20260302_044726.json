@@ -1,0 +1,58 @@
+[
+  {
+    "nom": "E - Logique",
+    "telephone": "25 864 612",
+    "adresse": "El Mourouj 2074",
+    "ville": "Tunis",
+    "latitude": 36.713434,
+    "longitude": 10.2095525,
+    "note_moyenne": null,
+    "nb_avis": null,
+    "site_web": null,
+    "secteur": "agence digitale",
+    "horaires": null,
+    "source": "google_maps"
+  },
+  {
+    "nom": "corail technologie",
+    "telephone": null,
+    "adresse": "P675+9RG, El Mourouj 2074",
+    "ville": "Tunis",
+    "latitude": 36.7134492,
+    "longitude": 10.2095829,
+    "note_moyenne": null,
+    "nb_avis": null,
+    "site_web": null,
+    "secteur": "agence digitale",
+    "horaires": null,
+    "source": "google_maps"
+  },
+  {
+    "nom": "Agence web Tunisie",
+    "telephone": "99 121 778",
+    "adresse": "P6C5+PVV, Av. d'Al-Qods, El Mourouj",
+    "ville": "Tunis",
+    "latitude": 36.7218669,
+    "longitude": 10.2096708,
+    "note_moyenne": null,
+    "nb_avis": null,
+    "site_web": "newtechnologies-tn.com",
+    "secteur": "agence digitale",
+    "horaires": null,
+    "source": "google_maps"
+  },
+  {
+    "nom": "Ikigai Agence de Communication Tunisie",
+    "telephone": "90 601 300",
+    "adresse": "Résidence Ines, Bloc A-1 3ème étage, Tunis 1082",
+    "ville": "Tunis",
+    "latitude": null,
+    "longitude": null,
+    "note_moyenne": 4.7,
+    "nb_avis": 31,
+    "site_web": "ikigai.tn",
+    "secteur": "agence digitale",
+    "horaires": null,
+    "source": "google_maps"
+  }
+]

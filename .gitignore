@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+.env
+*.log
+chromedriver.exe
+*.csv
+*.xlsx
+.idea/

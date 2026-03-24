@@ -1,0 +1,16 @@
+[
+  {
+    "nom": "Agence Web THE ROAD",
+    "telephone": "94 337 199",
+    "adresse": "THE DOT, Tunis 1053",
+    "ville": "Tunis",
+    "latitude": null,
+    "longitude": null,
+    "note_moyenne": 5.0,
+    "nb_avis": null,
+    "site_web": "theroad.tn",
+    "secteur": "agence digitale",
+    "horaires": null,
+    "source": "google_maps"
+  }
+]
