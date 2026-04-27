@@ -66,7 +66,7 @@ def create_driver(headless: bool = True) -> webdriver.Chrome:
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--window-size=1280,900")
     options.add_argument("--lang=fr-FR")
-    service = Service(ChromeDriverManager(driver_version="145").install())
+    service = Service(ChromeDriverManager().install())
     driver = webdriver.Chrome(service=service, options=options)
     return driver
 

@@ -69,28 +69,49 @@ CLUSTER_COLORS = ["#E74C3C", "#F39C12", "#2ECC71", "#3498DB",
 # ── Labels automatiques selon profil du cluster ──────────────────────────────
 def _auto_label(row: pd.Series, all_rows: pd.DataFrame) -> str:
     """
-    Attribue un label métier au cluster selon ses caractéristiques moyennes.
+    Attribue un label métier plus discriminant au cluster
+    selon ses caractéristiques moyennes.
     """
-    dig  = row["score_besoin_digital"]
-    pay  = row["score_capacite_payer"]
-    rep  = row["score_reputation"]
+    dig = row["score_besoin_digital"]
+    pay = row["score_capacite_payer"]
+    rep = row["score_reputation"]
+    joi = row.get("score_joignabilite", 0)
     score = row["score_moyen"]
-    nb   = row.get("nb_avis_moyen", 0)
+    nb = row.get("nb_avis_moyen", 0)
 
+    # 1. Très fort potentiel business + gros besoin digital
     if dig >= 25 and pay >= 18 and rep >= 12:
         return "🔥 Opportunité en or"
+
+    # 2. Très bon besoin digital + potentiel commercial élevé
     elif dig >= 25 and pay >= 12:
         return "⭐ Lead chaud sans site"
+
+    # 3. Très forte réputation / popularité
+    elif pay >= 20 and rep >= 12 and nb >= 80:
+        return "💰 Business populaire"
+
+    # 4. Très bon score global
     elif dig >= 20 and score >= 65:
         return "💡 Fort potentiel"
+
+    # 5. Présence digitale déjà bonne
     elif dig <= 5 and score >= 55:
         return "🌐 Digital établi"
-    elif pay >= 20 and rep >= 12:
-        return "💰 Business populaire"
+
+    # 6. Moyen-haut mais plus mûr commercialement
+    elif score >= 55 and pay >= 14:
+        return "📈 Potentiel commercial"
+
+    # 7. Moyen-haut mais plus besoin d’accompagnement digital
     elif score >= 55:
-        return "📈 Potentiel moyen-haut"
+        return "🛠️ Potentiel à convertir"
+
+    # 8. Niveau intermédiaire
     elif score >= 40:
         return "📋 À développer"
+
+    # 9. Faible priorité
     else:
         return "🔍 À qualifier"
 
@@ -461,28 +482,63 @@ def run_clustering(k_force: int = None, elbow_only: bool = False):
 
     # 6. Statistiques par cluster
     print("\n📊 Analyse des clusters…")
+
     agg = {
-        "score":               "mean",
-        "score_besoin_digital":"mean",
-        "score_capacite_payer":"mean",
-        "score_reputation":    "mean",
-        "score_joignabilite":  "mean",
-        "score_secteur":       "mean",
-        "score_ville":         "mean",
-        "nb_avis":             "mean",
-        "id":                  "count",
+        "score": "mean",
+        "score_besoin_digital": "mean",
+        "score_capacite_payer": "mean",
+        "score_reputation": "mean",
+        "score_joignabilite": "mean",
+        "score_secteur": "mean",
+        "score_ville": "mean",
+        "nb_avis": "mean",
+        "id": "count",
     }
     agg_cols = {k: v for k, v in agg.items() if k in df.columns}
+
     cluster_stats = df.groupby("cluster_id").agg(agg_cols).reset_index()
-    cluster_stats.rename(columns={"score": "score_moyen",
-                                   "id":    "nb_leads",
-                                   "nb_avis": "nb_avis_moyen"}, inplace=True)
-    cluster_stats = cluster_stats.sort_values("score_moyen", ascending=False)
+    cluster_stats.rename(columns={
+        "score": "score_moyen",
+        "id": "nb_leads",
+        "nb_avis": "nb_avis_moyen"
+    }, inplace=True)
+
+    # Trier par score moyen décroissant pour obtenir un ordre stable
+    cluster_stats = cluster_stats.sort_values("score_moyen", ascending=False).reset_index(drop=True)
+
+    # Créer un mapping stable : ancien cluster_id brut -> nouveau cluster_id stable
+    old_to_new_cluster_id = {
+        old_id: new_id
+        for new_id, old_id in enumerate(cluster_stats["cluster_id"].tolist())
+    }
+
+    # Appliquer le remapping stable aux leads
+    df["cluster_id"] = df["cluster_id"].map(old_to_new_cluster_id)
+
+    # Mettre à jour cluster_stats avec les nouveaux IDs stables
+    cluster_stats["cluster_id"] = cluster_stats["cluster_id"].map(old_to_new_cluster_id)
+    cluster_stats = cluster_stats.sort_values("cluster_id").reset_index(drop=True)
+
+    # Générer les labels métier après stabilisation
     cluster_stats["label"] = cluster_stats.apply(
         lambda r: _auto_label(r, cluster_stats), axis=1
     )
 
-    # Map cluster_id → label
+    # Rendre les labels uniques si nécessaire
+    label_counts = {}
+    unique_labels = []
+
+    for label in cluster_stats["label"]:
+        if label not in label_counts:
+            label_counts[label] = 1
+            unique_labels.append(label)
+        else:
+            label_counts[label] += 1
+            unique_labels.append(f"{label} #{label_counts[label]}")
+
+    cluster_stats["label"] = unique_labels
+
+    # Map cluster_id stable -> label
     id_to_label = dict(zip(cluster_stats["cluster_id"], cluster_stats["label"]))
     df["cluster_label"] = df["cluster_id"].map(id_to_label)
 
@@ -529,7 +585,7 @@ def run_clustering(k_force: int = None, elbow_only: bool = False):
     print(f"\n📊 Génération des visualisations…")
     cluster_labels_dict = dict(zip(cluster_stats["cluster_id"],
                                    cluster_stats["label"]))
-    plot_clusters_pca(X, labels, cluster_labels_dict, k)
+    plot_clusters_pca(X, df["cluster_id"].to_numpy(), cluster_labels_dict, k)
     plot_cluster_profiles(cluster_stats, k)
     plot_cluster_distribution(cluster_stats)
 

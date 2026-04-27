@@ -393,3 +393,8 @@ if __name__ == "__main__":
         )
         if not args.lead_id:
             afficher_resume()
+
+
+def run_recommandation_pipeline():
+    appliquer_recommandations(verbose=True)
+    afficher_resume()

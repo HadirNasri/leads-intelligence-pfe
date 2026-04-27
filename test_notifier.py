@@ -1,0 +1,5 @@
+from monitoring.change_detector import run_change_detection
+from notifications.notifier import run_notifier_with_changes
+
+changes = run_change_detection()
+run_notifier_with_changes(changes)

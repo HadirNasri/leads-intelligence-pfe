@@ -1,17 +1,70 @@
 import os
+import sys
 import math
+import logging
+import bcrypt
+from pathlib import Path
+from datetime import datetime, timedelta
+
 import psycopg2
+from psycopg2 import pool as pg_pool
 from psycopg2.extras import RealDictCursor
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, abort
+from flask import Flask, jsonify, request
 from flask_cors import CORS
-from datetime import datetime
-import argparse
+from flask_jwt_extended import (
+    JWTManager, jwt_required, create_access_token, get_jwt_identity, get_jwt
+)
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+
+# ═══════════════════════════════════════════════════════════════════════════
+# INITIALISATION
+# ═══════════════════════════════════════════════════════════════════════════
 
 load_dotenv()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+)
+logger = logging.getLogger("leads_api")
+
 app = Flask(__name__)
-CORS(app)  # Autoriser les requêtes cross-origin (dashboard, front-end)
+
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+CORS(app, origins=ALLOWED_ORIGINS, supports_credentials=True)
+
+_jwt_secret = os.getenv("JWT_SECRET_KEY")
+if not _jwt_secret:
+    raise RuntimeError(
+        "❌ JWT_SECRET_KEY manquante dans .env\n"
+        "   Ajoutez JWT_SECRET_KEY=<une_clé_longue> dans votre .env"
+    )
+app.config["JWT_SECRET_KEY"] = _jwt_secret
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=8)
+jwt = JWTManager(app)
+@app.errorhandler(500)
+def handle_500(e):
+    import traceback
+    logger.error("ERREUR 500:\n%s", traceback.format_exc())
+    return jsonify({"success": False, "error": str(e), "trace": traceback.format_exc()}), 500
+
+# Après — force memory:// si Redis non disponible
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["200 per hour", "30 per minute"],
+    storage_uri="memory://",   # ← force memory, ignore .env
+)
+
+API_VERSION      = "1.0"
+DEFAULT_PER_PAGE = 20
+MAX_PER_PAGE     = 100
+
+# ═══════════════════════════════════════════════════════════════════════════
+# BASE DE DONNÉES — Pool de connexions
+# ═══════════════════════════════════════════════════════════════════════════
 
 DB_CONFIG = {
     "host":     os.getenv("DB_HOST", "localhost"),
@@ -21,30 +74,61 @@ DB_CONFIG = {
     "password": os.getenv("DB_PASSWORD", ""),
 }
 
-API_VERSION = "1.0"
-DEFAULT_PER_PAGE = 20
-MAX_PER_PAGE     = 100
+_pool: pg_pool.ThreadedConnectionPool = None
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# HELPERS DB
-# ═══════════════════════════════════════════════════════════════════════════
+def get_pool() -> pg_pool.ThreadedConnectionPool:
+    global _pool
+    if _pool is None or _pool.closed:
+        _pool = pg_pool.ThreadedConnectionPool(minconn=2, maxconn=10, **DB_CONFIG)
+        logger.info("Pool PostgreSQL initialisé (min=2, max=10)")
+    return _pool
+
 
 def get_conn():
-    return psycopg2.connect(**DB_CONFIG)
+    return get_pool().getconn()
+
+
+def release_conn(conn):
+    get_pool().putconn(conn)
 
 
 def query(sql: str, params=None) -> list:
-    with get_conn() as conn:
+    conn = get_conn()
+    try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(sql, params or ())
             return [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        conn.rollback()
+        logger.error("Erreur SQL: %s | err=%s", sql[:80], e)
+        raise
+    finally:
+        release_conn(conn)
 
 
 def query_one(sql: str, params=None) -> dict | None:
     rows = query(sql, params)
     return rows[0] if rows else None
 
+
+def execute(sql: str, params=None) -> None:
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params or ())
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.error("Erreur execute: %s | err=%s", sql[:80], e)
+        raise
+    finally:
+        release_conn(conn)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# HELPERS RÉPONSE
+# ═══════════════════════════════════════════════════════════════════════════
 
 def success(data, meta: dict = None, status: int = 200):
     resp = {"success": True, "data": data}
@@ -62,11 +146,9 @@ def error(message: str, status: int = 400):
 # ═══════════════════════════════════════════════════════════════════════════
 
 def get_lead_columns() -> str:
-    """Retourne les colonnes disponibles dans la table leads."""
     ALWAYS = [
         "id", "nom", "telephone", "adresse", "ville",
-        "secteur", "site_web",
-        "note_moyenne", "nb_avis",
+        "secteur", "site_web", "note_moyenne", "nb_avis",
         "score", "priorite",
     ]
     OPTIONAL = [
@@ -91,6 +173,7 @@ def get_lead_columns() -> str:
     except Exception:
         return ", ".join(ALWAYS)
 
+
 LEAD_COLUMNS = get_lead_columns()
 
 SORTABLE_COLS = {
@@ -99,14 +182,124 @@ SORTABLE_COLS = {
     "score_reputation", "date_scoring", "id",
 }
 
+# ═══════════════════════════════════════════════════════════════════════════
+# SCORING ENGINE
+# ═══════════════════════════════════════════════════════════════════════════
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+try:
+    import pandas as pd
+    from scoring.scoring_engine import validate_scoring, compute_confidence
+
+    def compute_score(lead: dict) -> dict:
+        df = pd.DataFrame([lead])
+        _, df_out = validate_scoring(df)
+        row = df_out.iloc[0]
+
+        score    = float(row.get("score", 0))
+        priorite = str(row.get("priorite", "Faible"))
+        confiance = compute_confidence(row)
+
+        recommandations = {
+            "Haute":   "Contact immédiat — fort potentiel de conversion.",
+            "Moyenne": "À relancer sous 48h — potentiel moyen.",
+            "Faible":  "À garder en base — potentiel faible pour l'instant.",
+        }
+        recommandation = row.get("recommandation") or recommandations.get(priorite, "")
+
+        return {
+            "score":          round(score, 1),
+            "priorite":       priorite,
+            "recommandation": recommandation,
+            "confiance":      round(confiance, 1),
+            **{k: float(row[k]) for k in row.index if k.startswith("score_") and pd.notna(row[k])},
+        }
+
+    logger.info("Scoring engine chargé ✅")
+
+except ImportError as e:
+    compute_score = None
+    logger.warning("Scoring engine non disponible: %s", e)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# ROUTES
+# AUTH — helpers (définis AVANT les routes qui les utilisent)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def get_user(username: str) -> dict | None:
+    """Récupère un utilisateur actif depuis la table utilisateurs."""
+    return query_one("""
+        SELECT id, username, password_hash, role
+        FROM utilisateurs
+        WHERE username = %s AND actif = TRUE;
+    """, (username,))
+
+
+def verify_password(plain: str, hashed: str) -> bool:
+    """Vérifie un mot de passe contre son hash bcrypt."""
+    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ROUTES — AUTH
+# ═══════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/auth/login", methods=["POST"])
+def login():
+    try:
+        data     = request.get_json(silent=True) or {}
+        username = data.get("username", "").strip()
+        password = data.get("password", "")
+
+        if not username or not password:
+            return error("Username et mot de passe requis.", 400)
+
+        user = get_user(username)
+
+        if user is None:
+            return error("Identifiants incorrects.", 401)
+
+        if not verify_password(password, user["password_hash"]):
+            return error("Identifiants incorrects.", 401)
+
+        execute("UPDATE utilisateurs SET last_login = NOW() WHERE id = %s;", (user["id"],))
+
+        token = create_access_token(
+            identity=username,
+            additional_claims={"role": user["role"]}
+        )
+        return success({"access_token": token, "token_type": "Bearer", "role": user["role"]})
+
+    except Exception as e:
+        import traceback
+        return jsonify({"success": False, "error": str(e), "trace": traceback.format_exc()}), 500
+
+
+@app.route("/api/auth/me", methods=["GET"])
+@jwt_required()
+def me():
+    username = get_jwt_identity()
+    user = get_user(username)
+    if not user:
+        return error("Utilisateur introuvable.", 404)
+    return success({"username": user["username"], "role": user["role"]})
+
+
+@app.route("/api/cache/clear", methods=["POST"])
+@jwt_required()
+def clear_cache():
+    claims = get_jwt()
+    if claims.get("role") != "admin":
+        return error("Réservé aux administrateurs.", 403)
+    logger.info("Cache vidé par %s", get_jwt_identity())
+    return success({"message": "Cache vidé avec succès."})
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ROUTES — LEADS
 # ═══════════════════════════════════════════════════════════════════════════
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    """Santé de l'API et de la base de données."""
     try:
         row = query_one("SELECT COUNT(*) as nb FROM leads;")
         return success({
@@ -120,20 +313,10 @@ def health():
         return error(f"DB error: {e}", 503)
 
 
-# ── GET /api/leads ──────────────────────────────────────────────────────────
 @app.route("/api/leads", methods=["GET"])
+@jwt_required()
+@limiter.limit("60 per minute")
 def get_leads():
-    """
-    Liste paginée des leads avec filtres.
-
-    Query params :
-        secteur, priorite, cluster_id, site_type, ville
-        score_min, score_max
-        page (défaut 1), per_page (défaut 20, max 100)
-        sort (défaut score), order (asc|desc)
-        search  → recherche dans le nom
-    """
-    # ── Filtres ─────────────────────────────────────────────────────────────
     filters = []
     params  = []
 
@@ -173,7 +356,6 @@ def get_leads():
 
     where = ("WHERE " + " AND ".join(filters)) if filters else ""
 
-    # ── Tri ─────────────────────────────────────────────────────────────────
     sort  = request.args.get("sort", "score")
     order = request.args.get("order", "desc").upper()
     if sort not in SORTABLE_COLS:
@@ -181,35 +363,25 @@ def get_leads():
     if order not in ("ASC", "DESC"):
         order = "DESC"
 
-    # ── Pagination ───────────────────────────────────────────────────────────
     page     = max(1, request.args.get("page", 1, type=int))
-    per_page = min(MAX_PER_PAGE,
-                   max(1, request.args.get("per_page", DEFAULT_PER_PAGE, type=int)))
+    per_page = min(MAX_PER_PAGE, max(1, request.args.get("per_page", DEFAULT_PER_PAGE, type=int)))
     offset   = (page - 1) * per_page
 
-    # ── Count total ──────────────────────────────────────────────────────────
     count_row = query_one(f"SELECT COUNT(*) as nb FROM leads {where};", params)
     total     = count_row["nb"] if count_row else 0
     pages     = math.ceil(total / per_page) if total else 1
 
-    # ── Données ──────────────────────────────────────────────────────────────
-    sql = f"""
+    leads = query(f"""
         SELECT {LEAD_COLUMNS}
-        FROM leads
-        {where}
+        FROM leads {where}
         ORDER BY {sort} {order} NULLS LAST
         LIMIT %s OFFSET %s;
-    """
-    leads = query(sql, params + [per_page, offset])
+    """, params + [per_page, offset])
 
     return success(leads, meta={
-        "total":    total,
-        "page":     page,
-        "per_page": per_page,
-        "pages":    pages,
-        "sort":     sort,
-        "order":    order,
-        "filters":  {k: v for k, v in {
+        "total": total, "page": page, "per_page": per_page,
+        "pages": pages, "sort": sort, "order": order,
+        "filters": {k: v for k, v in {
             "secteur": secteur, "priorite": priorite,
             "cluster_id": cluster_id, "site_type": site_type,
             "ville": ville, "score_min": score_min,
@@ -218,11 +390,11 @@ def get_leads():
     })
 
 
-# ── GET /api/leads/top ──────────────────────────────────────────────────────
 @app.route("/api/leads/top", methods=["GET"])
+@jwt_required()
+@limiter.limit("60 per minute")
 def get_top_leads():
-    """Top N leads par score (défaut N=10)."""
-    n = min(50, max(1, request.args.get("n", 10, type=int)))
+    n       = min(50, max(1, request.args.get("n", 10, type=int)))
     secteur = request.args.get("secteur")
 
     where  = "WHERE score IS NOT NULL"
@@ -241,56 +413,48 @@ def get_top_leads():
     return success(leads, meta={"n": n, "secteur": secteur})
 
 
-# ── GET /api/leads/stats ────────────────────────────────────────────────────
 @app.route("/api/leads/stats", methods=["GET"])
+@jwt_required()
+@limiter.limit("20 per minute")
 def get_stats():
-    """Statistiques globales du pipeline."""
     stats = query_one("""
         SELECT
-            COUNT(*)                                            AS total_leads,
-            ROUND(AVG(score)::numeric, 1)                       AS score_moyen,
-            ROUND(MAX(score)::numeric, 1)                       AS score_max,
-            ROUND(MIN(score)::numeric, 1)                       AS score_min,
-            SUM(CASE WHEN priorite = 'Haute'   THEN 1 ELSE 0 END) AS haute,
-            SUM(CASE WHEN priorite = 'Moyenne' THEN 1 ELSE 0 END) AS moyenne,
-            SUM(CASE WHEN priorite = 'Faible'  THEN 1 ELSE 0 END) AS faible,
-            SUM(CASE WHEN site_type = 'none'   THEN 1 ELSE 0 END) AS sans_site,
-            SUM(CASE WHEN site_type = 'social' THEN 1 ELSE 0 END) AS social_only,
-            SUM(CASE WHEN site_type = 'real'   THEN 1 ELSE 0 END) AS avec_site,
-            SUM(CASE WHEN bonus_strat > 0      THEN 1 ELSE 0 END) AS leads_bonus,
-            ROUND(AVG(nb_avis)::numeric, 1)                     AS nb_avis_moyen,
-            ROUND(AVG(note_moyenne)::numeric, 2)                 AS note_moyenne_globale
-        FROM leads
-        WHERE score IS NOT NULL;
+            COUNT(*)                                               AS total_leads,
+            ROUND(AVG(score)::numeric, 1)                          AS score_moyen,
+            ROUND(MAX(score)::numeric, 1)                          AS score_max,
+            ROUND(MIN(score)::numeric, 1)                          AS score_min,
+            SUM(CASE WHEN priorite = 'Haute'   THEN 1 ELSE 0 END)  AS haute,
+            SUM(CASE WHEN priorite = 'Moyenne' THEN 1 ELSE 0 END)  AS moyenne,
+            SUM(CASE WHEN priorite = 'Faible'  THEN 1 ELSE 0 END)  AS faible,
+            SUM(CASE WHEN site_type = 'none'   THEN 1 ELSE 0 END)  AS sans_site,
+            SUM(CASE WHEN site_type = 'social' THEN 1 ELSE 0 END)  AS social_only,
+            SUM(CASE WHEN site_type = 'real'   THEN 1 ELSE 0 END)  AS avec_site,
+            SUM(CASE WHEN bonus_strat > 0      THEN 1 ELSE 0 END)  AS leads_bonus,
+            ROUND(AVG(nb_avis)::numeric, 1)                        AS nb_avis_moyen,
+            ROUND(AVG(note_moyenne)::numeric, 2)                   AS note_moyenne_globale
+        FROM leads WHERE score IS NOT NULL;
     """)
 
-    # Stats par secteur
     par_secteur = query("""
         SELECT
             COALESCE(secteur_detected, secteur, 'other') AS secteur,
             COUNT(*)                        AS nb_leads,
             ROUND(AVG(score)::numeric, 1)   AS score_moyen,
             SUM(CASE WHEN priorite = 'Haute' THEN 1 ELSE 0 END) AS priorite_haute
-        FROM leads
-        WHERE score IS NOT NULL
+        FROM leads WHERE score IS NOT NULL
         GROUP BY COALESCE(secteur_detected, secteur, 'other')
         ORDER BY score_moyen DESC;
     """)
 
-    # Stats par cluster
     par_cluster = query("""
-        SELECT
-            cluster_id,
-            cluster_label,
-            COUNT(*)                        AS nb_leads,
-            ROUND(AVG(score)::numeric, 1)   AS score_moyen
-        FROM leads
-        WHERE cluster_id IS NOT NULL
+        SELECT cluster_id, cluster_label,
+            COUNT(*)                      AS nb_leads,
+            ROUND(AVG(score)::numeric, 1) AS score_moyen
+        FROM leads WHERE cluster_id IS NOT NULL
         GROUP BY cluster_id, cluster_label
         ORDER BY score_moyen DESC;
     """)
 
-    # NLP stats
     nlp = query_one("""
         SELECT
             COUNT(*) FILTER (WHERE pct_avis_positif IS NOT NULL) AS leads_avec_nlp,
@@ -300,18 +464,17 @@ def get_stats():
     """)
 
     return success({
-        "global":      stats,
-        "par_secteur": par_secteur,
-        "par_cluster": par_cluster,
-        "nlp":         nlp,
+        "global":       stats,
+        "par_secteur":  par_secteur,
+        "par_cluster":  par_cluster,
+        "nlp":          nlp,
         "generated_at": datetime.now().isoformat(),
     })
 
 
-# ── GET /api/leads/secteurs ─────────────────────────────────────────────────
 @app.route("/api/leads/secteurs", methods=["GET"])
+@jwt_required()
 def get_secteurs():
-    """Liste des secteurs disponibles avec comptage."""
     secteurs = query("""
         SELECT
             COALESCE(secteur_detected, secteur, 'other') AS secteur,
@@ -325,329 +488,172 @@ def get_secteurs():
     return success(secteurs)
 
 
-# ── GET /api/leads/clusters ─────────────────────────────────────────────────
 @app.route("/api/leads/clusters", methods=["GET"])
+@jwt_required()
 def get_clusters():
-    """Résumé des clusters K-Means."""
     clusters = query("""
-        SELECT
-            cluster_id,
-            cluster_label,
+        SELECT cluster_id, cluster_label,
             COUNT(*)                        AS nb_leads,
             ROUND(AVG(score)::numeric, 1)   AS score_moyen,
             ROUND(MIN(score)::numeric, 1)   AS score_min,
             ROUND(MAX(score)::numeric, 1)   AS score_max,
-            SUM(CASE WHEN site_type='none'   THEN 1 ELSE 0 END) AS sans_site,
-            SUM(CASE WHEN priorite='Haute'   THEN 1 ELSE 0 END) AS priorite_haute
-        FROM leads
-        WHERE cluster_id IS NOT NULL
+            SUM(CASE WHEN site_type='none'  THEN 1 ELSE 0 END) AS sans_site,
+            SUM(CASE WHEN priorite='Haute'  THEN 1 ELSE 0 END) AS priorite_haute
+        FROM leads WHERE cluster_id IS NOT NULL
         GROUP BY cluster_id, cluster_label
         ORDER BY score_moyen DESC;
     """)
     return success(clusters)
 
 
-# ── GET /api/leads/<id> ─────────────────────────────────────────────────────
-@app.route("/api/leads/<int:lead_id>", methods=["GET"])
-def get_lead(lead_id: int):
-    """Détail complet d'un lead + ses avis."""
-    lead = query_one(f"""
-        SELECT {LEAD_COLUMNS}
-        FROM leads WHERE id = %s;
-    """, (lead_id,))
+@app.route("/api/leads/alertes", methods=["GET"])
+@jwt_required()
+def get_alertes():
+    alertes = query("""
+        SELECT id, nom, secteur_detected, ville, score, priorite,
+               pct_avis_negatif, pct_avis_positif, nb_avis, note_moyenne, recommandation
+        FROM leads WHERE pct_avis_negatif > 30
+        ORDER BY pct_avis_negatif DESC;
+    """)
+    return success(alertes, meta={"nb_alertes": len(alertes)})
 
+
+@app.route("/api/leads/<int:lead_id>", methods=["GET"])
+@jwt_required()
+def get_lead(lead_id: int):
+    lead = query_one(f"SELECT {LEAD_COLUMNS} FROM leads WHERE id = %s;", (lead_id,))
     if not lead:
         return error(f"Lead {lead_id} introuvable.", 404)
 
-    # Avis associés
     avis = query("""
         SELECT id, auteur, note_avis, date_avis, texte, sentiment, sentiment_score
-        FROM avis
-        WHERE lead_id = %s
-        ORDER BY id;
+        FROM avis WHERE lead_id = %s ORDER BY id;
     """, (lead_id,))
 
     lead["avis"] = avis
     lead["nb_avis_collectes"] = len(avis)
-
     return success(lead)
 
 
-# ── POST /api/leads/<id>/score ──────────────────────────────────────────────
 @app.route("/api/leads/<int:lead_id>/score", methods=["POST"])
+@jwt_required()
 def rescore_lead(lead_id: int):
-    """
-    Rescorer un lead manuellement via l'API.
-    Importe et appelle compute_score() du scoring engine.
-    """
+    if compute_score is None:
+        return error("Scoring engine non disponible", 503)
+
     lead = query_one("SELECT * FROM leads WHERE id = %s;", (lead_id,))
     if not lead:
         return error(f"Lead {lead_id} introuvable.", 404)
 
     try:
-        import sys
-        from pathlib import Path
-        sys.path.insert(0, str(Path(__file__).parent.parent))
-        from scoring.scoring_engine import compute_score
-
         result = compute_score(lead)
+        execute("""
+            UPDATE leads SET
+                score          = %s,
+                priorite       = %s,
+                recommandation = %s,
+                date_scoring   = NOW()
+            WHERE id = %s;
+        """, (result["score"], result["priorite"], result["recommandation"], lead_id))
 
-        # Mettre à jour en base
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE leads SET
-                        score        = %s,
-                        priorite     = %s,
-                        recommandation = %s,
-                        date_scoring = NOW()
-                    WHERE id = %s;
-                """, (result["score"], result["priorite"],
-                      result["recommandation"], lead_id))
-            conn.commit()
-
+        logger.info("Lead %s rescoré → %s (%s)", lead_id, result["score"], result["priorite"])
         return success({
-            "lead_id":       lead_id,
-            "nom":           lead.get("nom"),
-            "score":         result["score"],
-            "priorite":      result["priorite"],
+            "lead_id":        lead_id,
+            "nom":            lead.get("nom"),
+            "score":          result["score"],
+            "priorite":       result["priorite"],
             "recommandation": result["recommandation"],
-            "detail":        {k: v for k, v in result.items()
-                              if k.startswith("score_")},
+            "detail":         {k: v for k, v in result.items() if k.startswith("score_")},
         })
     except Exception as e:
+        logger.exception("Erreur lors du scoring du lead %s", lead_id)
         return error(f"Erreur scoring : {e}", 500)
 
 
-# ── GET /api/leads/alertes ──────────────────────────────────────────────────
-@app.route("/api/leads/alertes", methods=["GET"])
-def get_alertes():
-    """Leads avec alertes NLP (> 30% avis négatifs)."""
-    alertes = query("""
-        SELECT id, nom, secteur_detected, ville, score, priorite,
-               pct_avis_negatif, pct_avis_positif, nb_avis, note_moyenne,
-               recommandation
-        FROM leads
-        WHERE pct_avis_negatif > 30
-        ORDER BY pct_avis_negatif DESC;
-    """)
-    return success(alertes, meta={"nb_alertes": len(alertes)})
+# ── Swagger UI ────────────────────────────────────────────────────────────
+import json as _json
 
-# ════════════════════════════════════════════════════════════════════════════
-# PATCH app.py — Ajouter ces 2 endpoints dans api/app.py
-# Coller après l'endpoint /api/leads/alertes
-# ════════════════════════════════════════════════════════════════════════════
 
-# ── GET /api/leads/recommandations ──────────────────────────────────────────
-@app.route("/api/leads/recommandations", methods=["GET"])
-def get_recommandations():
-    """
-    Recommandations commerciales groupées par priorité.
+@app.route("/docs")
+def swagger_ui():
+    return """<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <title>Leads Intelligence API</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/5.17.14/swagger-ui.min.css">
+</head>
+<body>
+    <div id="swagger-ui"></div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/5.17.14/swagger-ui-bundle.min.js"></script>
+    <script>
+        SwaggerUIBundle({
+            url: "/api/openapi.json",
+            dom_id: "#swagger-ui",
+            presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],
+            layout: "BaseLayout",
+            deepLinking: true,
+            persistAuthorization: true,
+        });
+    </script>
+</body>
+</html>"""
 
-    Query params :
-        ?priorite=Haute|Moyenne|Faible
-        ?urgence=Immédiate|Planifiée|Long terme
-        ?secteur=restaurant
-        ?n=20  (nombre max de leads, défaut 50)
-    """
-    priorite = request.args.get("priorite")
-    urgence  = request.args.get("urgence")
-    secteur  = request.args.get("secteur")
-    n        = min(200, max(1, request.args.get("n", 50, type=int)))
-
-    filters = ["urgence_reco IS NOT NULL", "score IS NOT NULL"]
-    params  = []
-
-    if priorite:
-        filters.append("urgence_reco = %s")
-        params.append(priorite)
-    if urgence:
-        filters.append("urgence_reco = %s")
-        params.append(urgence)
-    if secteur:
-        filters.append("(secteur = %s OR secteur_detected = %s)")
-        params += [secteur, secteur]
-
-    where = "WHERE " + " AND ".join(filters)
-
-    # Données leads avec recommandations
-    leads = query(f"""
-        SELECT
-            id, nom, secteur_detected, ville, score, priorite,
-            site_type, nb_avis, note_moyenne,
-            recommandation, code_recommandation, type_offre,
-            urgence_reco, raison_reco,
-            pct_avis_positif, pct_avis_negatif,
-            cluster_id, cluster_label
-        FROM leads
-        {where}
-        ORDER BY
-            CASE urgence_reco
-                WHEN 'Immédiate'  THEN 1
-                WHEN 'Planifiée'  THEN 2
-                WHEN 'Long terme' THEN 3
-                ELSE 4
-            END,
-            score DESC NULLS LAST
-        LIMIT %s;
-    """, params + [n])
-
-    # Résumé par priorité
-    resume = query("""
-        SELECT
-            urgence_reco,
-            type_offre,
-            COUNT(*) as nb_leads,
-            ROUND(AVG(score)::numeric, 1) as score_moyen,
-            ROUND(MAX(score)::numeric, 1) as score_max
-        FROM leads
-        WHERE urgence_reco IS NOT NULL AND score IS NOT NULL
-        GROUP BY urgence_reco, type_offre
-        ORDER BY
-            CASE urgence_reco
-                WHEN 'Immédiate'  THEN 1
-                WHEN 'Planifiée'  THEN 2
-                WHEN 'Long terme' THEN 3
-            END, nb_leads DESC;
-    """)
-
-    # KPIs
-    kpis = query_one("""
-        SELECT
-            COUNT(*) FILTER (WHERE urgence_reco = 'Immédiate')  AS haute_priorite,
-            COUNT(*) FILTER (WHERE urgence_reco = 'Planifiée')  AS moyenne_priorite,
-            COUNT(*) FILTER (WHERE urgence_reco = 'Long terme') AS faible_priorite,
-            COUNT(*) FILTER (WHERE urgence_reco IS NOT NULL)    AS total_avec_reco
-        FROM leads WHERE score IS NOT NULL;
-    """)
-
-    return success({
-        "leads":  leads,
-        "resume": resume,
-        "kpis":   kpis,
-    }, meta={
-        "total":    len(leads),
-        "filters":  {"priorite": priorite, "urgence": urgence, "secteur": secteur},
+@app.route("/api/openapi.json")
+def openapi_spec():
+    return jsonify({
+        "openapi": "3.0.0",
+        "info": {"title": "Leads Intelligence API", "version": "1.0.0"},
+        "components": {
+            "securitySchemes": {
+                "BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
+            }
+        },
+        "security": [{"BearerAuth": []}],
+        "paths": {
+            "/api/health":          {"get":  {"tags": ["Système"],         "summary": "Santé API",                    "security": []}},
+            "/api/auth/login": {
+    "post": {
+        "tags": ["Auth"],
+        "summary": "Login → token JWT",
+        "security": [],
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["username", "password"],
+                        "properties": {
+                            "username": {"type": "string", "example": "fatma arfaoui"},
+                            "password": {"type": "string", "example": "Fatouma123."}
+                        }
+                    }
+                }
+            }
+        },
+        "responses": {
+            "200": {"description": "Token JWT retourné"},
+            "401": {"description": "Identifiants incorrects"}
+        }
+    }
+},
+            "/api/auth/me":         {"get":  {"tags": ["Auth"],            "summary": "Profil connecté"}},
+            "/api/leads":           {"get":  {"tags": ["Leads"],           "summary": "Liste paginée avec filtres"}},
+            "/api/leads/top":       {"get":  {"tags": ["Leads"],           "summary": "Top N leads par score"}},
+            "/api/leads/stats":     {"get":  {"tags": ["Statistiques"],    "summary": "Stats globales du pipeline"}},
+            "/api/leads/secteurs":  {"get":  {"tags": ["Statistiques"],    "summary": "Secteurs disponibles"}},
+            "/api/leads/clusters":  {"get":  {"tags": ["Statistiques"],    "summary": "Clusters K-Means"}},
+            "/api/leads/alertes":   {"get":  {"tags": ["Leads"],           "summary": "Alertes NLP > 30% négatifs"}},
+            "/api/leads/{lead_id}": {"get":  {"tags": ["Leads"],           "summary": "Détail lead + avis",
+                "parameters": [{"name": "lead_id", "in": "path", "required": True, "schema": {"type": "integer"}}]}},
+            "/api/leads/{lead_id}/score": {"post": {"tags": ["Scoring"],  "summary": "Rescorer un lead",
+                "parameters": [{"name": "lead_id", "in": "path", "required": True, "schema": {"type": "integer"}}]}},
+        }
     })
-
-
-# ── GET /api/leads/<id>/recommandation ──────────────────────────────────────
-@app.route("/api/leads/<int:lead_id>/recommandation", methods=["GET", "POST"])
-def get_lead_recommandation(lead_id: int):
-    """
-    GET  → Recommandation actuelle d'un lead
-    POST → Recalculer la recommandation d'un lead
-    """
-    lead = query_one("SELECT * FROM leads WHERE id = %s;", (lead_id,))
-    if not lead:
-        return error(f"Lead {lead_id} introuvable.", 404)
-
-    if request.method == "POST":
-        # Recalculer via le moteur
-        try:
-            import sys
-            from pathlib import Path
-            sys.path.insert(0, str(Path(__file__).parent.parent))
-            from recommandation_engine import generer_recommandation
-
-            reco = generer_recommandation(lead)
-
-            with get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        UPDATE leads SET
-                            recommandation      = %s,
-                            code_recommandation = %s,
-                            type_offre          = %s,
-                            urgence_reco        = %s,
-                            raison_reco         = %s
-                        WHERE id = %s;
-                    """, (
-                        reco["action"], reco["code"], reco["type_offre"],
-                        reco["urgence"], reco["raison"], lead_id
-                    ))
-                conn.commit()
-
-            return success({
-                "lead_id":      lead_id,
-                "nom":          lead.get("nom"),
-                "score":        reco["score"],
-                "priorite":     reco["priorite_reco"],
-                "recommandation": reco,
-            })
-        except Exception as e:
-            return error(f"Erreur recommandation : {e}", 500)
-
-    # GET — retourner la recommandation existante
-    return success({
-        "lead_id":           lead_id,
-        "nom":               lead.get("nom"),
-        "score":             lead.get("score"),
-        "priorite":          lead.get("priorite"),
-        "recommandation":    lead.get("recommandation"),
-        "code":              lead.get("code_recommandation"),
-        "type_offre":        lead.get("type_offre"),
-        "urgence":           lead.get("urgence_reco"),
-        "raison":            lead.get("raison_reco"),
-    })
-
-# ── Mettre à jour print_routes() dans app.py — ajouter ces 2 lignes :
-# ("GET",  "/api/leads/recommandations",       "Recommandations par priorité"),
-# ("GET/POST", "/api/leads/<id>/recommandation", "Recommandation d'un lead"),
-# ═══════════════════════════════════════════════════════════════════════════
-# GESTION DES ERREURS
-# ═══════════════════════════════════════════════════════════════════════════
-
-@app.errorhandler(404)
-def not_found(e):
-    return error("Route introuvable.", 404)
-
-
-@app.errorhandler(405)
-def method_not_allowed(e):
-    return error("Méthode HTTP non autorisée.", 405)
-
-
-@app.errorhandler(500)
-def internal_error(e):
-    return error("Erreur interne du serveur.", 500)
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # POINT D'ENTRÉE
 # ═══════════════════════════════════════════════════════════════════════════
 
-def print_routes():
-    print("\n  ── Endpoints disponibles ─────────────────────────────────")
-    routes = [
-        ("GET",  "/api/health",           "Santé de l'API"),
-        ("GET",  "/api/leads",            "Liste paginée (filtres, tri)"),
-        ("GET",  "/api/leads/top",        "Top N leads par score"),
-        ("GET",  "/api/leads/stats",      "Statistiques globales"),
-        ("GET",  "/api/leads/secteurs",   "Liste des secteurs"),
-        ("GET",  "/api/leads/clusters",   "Résumé des clusters"),
-        ("GET",  "/api/leads/alertes",    "Alertes NLP"),
-        ("GET",  "/api/leads/<id>",       "Détail d'un lead + avis"),
-        ("POST", "/api/leads/<id>/score", "Rescorer un lead"),
-    ]
-    for method, route, desc in routes:
-        print(f"  {method:5s}  {route:35s}  {desc}")
-    print()
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="API Flask — Leads")
-    parser.add_argument("--port",  type=int,  default=5000)
-    parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--host",  type=str,  default="0.0.0.0")
-    args = parser.parse_args()
-
-    print("\n" + "═" * 65)
-    print("  🚀  API REST FLASK — SYSTÈME DE LEADS")
-    print("═" * 65)
-    print(f"  URL     : http://localhost:{args.port}")
-    print(f"  Version : {API_VERSION}")
-    print(f"  Debug   : {args.debug}")
-    print_routes()
-
-    app.run(host=args.host, port=args.port, debug=args.debug)
+    app.run(debug=False, host="0.0.0.0", port=5000)

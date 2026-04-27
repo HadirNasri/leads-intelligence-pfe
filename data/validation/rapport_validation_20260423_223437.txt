@@ -1,0 +1,26 @@
+=================================================================
+  RAPPORT DE VALIDATION — SCORING ENGINE
+  Généré le : 2026-04-23 22:34:37
+=================================================================
+
+LEADS ANALYSÉS : 3
+
+DISTRIBUTION DES SCORES
+  Minimum    : 22.0
+  Q1         : 33.5
+  Médiane    : 45.0
+  Moyenne    : 49.7
+  Q3         : 63.5
+  Maximum    : 82.0
+  Écart-type : 30.3
+
+RÉPARTITION PAR PRIORITÉ
+  Haute    :    1 leads (33.3%)
+  Moyenne  :    1 leads (33.3%)
+  Faible   :    1 leads (33.3%)
+
+CORRÉLATIONS
+
+CONFIANCE DES DONNÉES
+  Confiance moyenne      : 60%
+  Leads < 60% confiance  : 0
