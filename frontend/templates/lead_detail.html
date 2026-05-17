@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}{{ lead.get('nom', 'Lead') }} — Leads Intelligence{% endblock %}
+
+{% block content %}
+<div class="page-header d-flex justify-content-between align-items-start">
+  <div>
+    <a href="{{ url_for('leads') }}" style="font-size:13px;color:#6C757D;text-decoration:none;">← Retour aux leads</a>
+    <h1 class="mt-1">{{ lead.get('nom', '—') }}</h1>
+    <p>{{ lead.get('secteur', '') }} · {{ lead.get('ville', '') }}</p>
+  </div>
+  {% set s = lead.get('score', 0) or 0 %}
+  <span class="score-pill fs-5 {% if s >= 70 %}score-high{% elif s >= 40 %}score-mid{% else %}score-low{% endif %}" style="padding:8px 20px;">
+    Score : {{ s }}
+  </span>
+</div>
+
+<div class="row g-3">
+  <!-- Infos générales -->
+  <div class="col-md-6">
+    <div class="table-card p-4">
+      <h5 class="mb-3" style="font-size:15px;font-weight:600;">Informations générales</h5>
+      <table class="table table-sm mb-0">
+        <tr><td style="color:#6C757D;font-size:13px;">Téléphone</td><td style="font-size:13px;">{{ lead.get('telephone', '—') }}</td></tr>
+        <tr><td style="color:#6C757D;font-size:13px;">Adresse</td><td style="font-size:13px;">{{ lead.get('adresse', '—') }}</td></tr>
+        <tr><td style="color:#6C757D;font-size:13px;">Note Google</td><td style="font-size:13px;">{{ lead.get('note_moyenne', '—') }} ★ ({{ lead.get('nb_avis', 0) }} avis)</td></tr>
+        <tr><td style="color:#6C757D;font-size:13px;">Site web</td>
+          <td style="font-size:13px;">
+            {% if lead.get('has_website') %}
+              <span class="badge-web-yes">Présent</span>
+            {% else %}
+              <span class="badge-web-no">Absent</span>
+            {% endif %}
+          </td>
+        </tr>
+        <tr><td style="color:#6C757D;font-size:13px;">Présence digitale</td><td style="font-size:13px;">{{ lead.get('digital_presence_score', '—') }}</td></tr>
+        <tr><td style="color:#6C757D;font-size:13px;">Cluster</td><td style="font-size:13px;">{{ lead.get('cluster_label', '—') }}</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <!-- Score détail -->
+  <div class="col-md-6">
+    <div class="table-card p-4">
+      <h5 class="mb-3" style="font-size:15px;font-weight:600;">Détail du score</h5>
+      {% set dimensions = [
+        ('Besoin digital', lead.get('score_besoin_digital', 0), 30),
+        ('Capacité à payer', lead.get('score_capacite', 0), 25),
+        ('Réputation', lead.get('score_reputation', 0), 15),
+        ('Joignabilité', lead.get('score_joignabilite', 0), 10),
+        ('Secteur', lead.get('score_secteur', 0), 10),
+        ('Ville', lead.get('score_ville', 0), 10),
+      ] %}
+      {% for label, val, max_val in dimensions %}
+      <div class="mb-2">
+        <div class="d-flex justify-content-between mb-1">
+          <span style="font-size:12px;color:#374151;">{{ label }}</span>
+          <span style="font-size:12px;color:#6C757D;">{{ val or 0 }} / {{ max_val }}</span>
+        </div>
+        <div style="height:6px;background:#F3F4F6;border-radius:3px;overflow:hidden;">
+          <div style="height:100%;width:{{ ((val or 0) / max_val * 100)|int }}%;background:#1D9E75;border-radius:3px;"></div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- Avis -->
+  {% if lead.get('avis') %}
+  <div class="col-12">
+    <div class="table-card p-4">
+      <h5 class="mb-3" style="font-size:15px;font-weight:600;">Avis clients</h5>
+      <div class="row g-2">
+        {% for avis in lead.avis[:6] %}
+        <div class="col-md-6">
+          <div style="background:#F9FAFB;border-radius:8px;padding:12px;">
+            <div class="d-flex justify-content-between mb-1">
+              <span style="font-size:12px;font-weight:500;">{{ avis.get('auteur', 'Anonyme') }}</span>
+              <span style="font-size:12px;color:#6C757D;">{{ avis.get('note', '') }} ★</span>
+            </div>
+            <p style="font-size:12px;color:#6C757D;margin:0;">{{ avis.get('texte', '') }}</p>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

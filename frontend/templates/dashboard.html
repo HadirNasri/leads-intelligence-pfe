@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Leads Intelligence{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1>Dashboard</h1>
+  <p>Vue d'ensemble des leads — Tunis & régions</p>
+</div>
+
+<!-- KPI CARDS -->
+<div class="row g-3 mb-4">
+  <div class="col-md-3">
+    <div class="kpi-card">
+      <div class="kpi-label">Total leads</div>
+      <div class="kpi-value">{{ stats.get('total_leads', 0) }}</div>
+      <span class="kpi-badge" style="background:#D1FAE5;color:#065F46;">en base</span>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="kpi-card">
+      <div class="kpi-label">Score moyen</div>
+      <div class="kpi-value">{{ "%.1f"|format(stats.get('score_moyen', 0)) }}</div>
+      <span class="kpi-badge" style="background:#DBEAFE;color:#1E40AF;">sur 100</span>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="kpi-card">
+      <div class="kpi-label">Priorité haute</div>
+      <div class="kpi-value">{{ stats.get('nb_haute_priorite', 0) }}</div>
+      <span class="kpi-badge" style="background:#D1FAE5;color:#065F46;">score ≥ 70</span>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="kpi-card">
+      <div class="kpi-label">Alertes NLP</div>
+      <div class="kpi-value">{{ stats.get('nb_alertes', 0) }}</div>
+      <span class="kpi-badge" style="background:#FEF3C7;color:#92400E;">à traiter</span>
+    </div>
+  </div>
+</div>
+
+<!-- CHARTS ROW -->
+<div class="row g-3 mb-4">
+  <!-- Secteurs -->
+  <div class="col-md-6">
+    <div class="table-card p-4">
+      <h5 class="mb-4" style="font-size:15px;font-weight:600;">Top secteurs</h5>
+      <canvas id="secteurChart" height="200"></canvas>
+    </div>
+  </div>
+  <!-- Clusters -->
+  <div class="col-md-6">
+    <div class="table-card p-4">
+      <h5 class="mb-4" style="font-size:15px;font-weight:600;">Clusters K-Means</h5>
+      <canvas id="clusterChart" height="200"></canvas>
+    </div>
+  </div>
+</div>
+
+<!-- TOP LEADS TABLE -->
+<div class="table-card">
+  <div class="table-card-header">
+    <h5>Top leads</h5>
+    <a href="{{ url_for('leads') }}" style="font-size:13px;color:#1D9E75;text-decoration:none;">Voir tous →</a>
+  </div>
+  <table class="table table-hover mb-0">
+    <thead>
+      <tr>
+        <th class="px-4 py-3">Nom</th>
+        <th class="py-3">Secteur</th>
+        <th class="py-3">Ville</th>
+        <th class="py-3">Score</th>
+        <th class="py-3">Priorité</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for lead in top_leads %}
+      <tr>
+        <td class="px-4">
+          <a href="{{ url_for('lead_detail', lead_id=lead.get('id', 0)) }}" style="color:#212529;text-decoration:none;font-weight:500;">
+            {{ lead.get('nom', '—') }}
+          </a>
+        </td>
+        <td>{{ lead.get('secteur', '—') }}</td>
+        <td>{{ lead.get('ville', '—') }}</td>
+        <td>
+          {% set s = lead.get('score', 0) %}
+          <span class="score-pill {% if s >= 70 %}score-high{% elif s >= 40 %}score-mid{% else %}score-low{% endif %}">
+            {{ s }}
+          </span>
+        </td>
+        <td>
+          {% if s >= 70 %}
+            <span style="color:#065F46;font-weight:500;">Haute</span>
+          {% elif s >= 40 %}
+            <span style="color:#92400E;font-weight:500;">Moyenne</span>
+          {% else %}
+            <span style="color:#991B1B;font-weight:500;">Faible</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="text-center text-muted py-4">Aucun lead disponible</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const secteurs = {{ secteurs | tojson }};
+const clusters = {{ clusters | tojson }};
+
+// Secteurs chart
+if (secteurs.length > 0) {
+  const labels = secteurs.map(s => s.secteur || s.name || s);
+  const values = secteurs.map(s => s.count || s.nb_leads || 0);
+  new Chart(document.getElementById('secteurChart'), {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [{
+        data: values,
+        backgroundColor: '#1D9E75',
+        borderRadius: 6,
+        borderSkipped: false,
+      }]
+    },
+    options: {
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { grid: { display: false } },
+        y: { grid: { color: '#F3F4F6' }, ticks: { font: { size: 11 } } }
+      }
+    }
+  });
+}
+
+// Clusters chart
+if (clusters.length > 0) {
+  const clabels = clusters.map(c => c.cluster_label || c.label || `Cluster ${c.cluster_id}`);
+  const cvalues = clusters.map(c => c.count || c.nb_leads || 0);
+  new Chart(document.getElementById('clusterChart'), {
+    type: 'doughnut',
+    data: {
+      labels: clabels,
+      datasets: [{
+        data: cvalues,
+        backgroundColor: ['#1D9E75','#378ADD','#7F77DD','#EF9F27','#D85A30'],
+        borderWidth: 0,
+      }]
+    },
+    options: {
+      plugins: {
+        legend: { position: 'right', labels: { font: { size: 12 }, padding: 16 } }
+      },
+      cutout: '60%',
+    }
+  });
+}
+</script>
+{% endblock %}

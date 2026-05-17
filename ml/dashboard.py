@@ -13,7 +13,7 @@ from plotly.subplots import make_subplots
 from page_carte import page_carte
 from page_detail_lead import page_detail_lead
 from feedback_loop import render_feedback_buttons, render_feedback_analysis
-
+from feedback_loop import run_feedback_loop, charger_poids
 load_dotenv()
 
 # ── Config page ──────────────────────────────────────────────────────────────
@@ -2227,6 +2227,48 @@ def page_contact_tracking(df: pd.DataFrame):
     st.markdown("---")
     st.markdown("## 📊 Analyse du feedback — Validation du scoring")
     render_feedback_analysis()
+
+    # ── Boucle de feedback automatique ──────────────────────────
+    st.markdown("---")
+    st.markdown("## 🔄 Ajustement automatique des poids")
+
+    from feedback_loop import load_feedback_data
+    nb_feedbacks = len(load_feedback_data())
+
+    col_fb1, col_fb2 = st.columns([2, 1])
+
+    with col_fb1:
+        st.info(f"**{nb_feedbacks} feedbacks enregistrés** — minimum 20 requis pour l'ajustement automatique.")
+        poids_actuels = charger_poids()
+        st.markdown("**Poids actuels du scoring :**")
+        poids_df = pd.DataFrame([
+            {"Dimension": k.replace("score_", "").replace("_", " ").title(), "Poids (pts)": v}
+            for k, v in poids_actuels.items()
+        ])
+        st.dataframe(poids_df, hide_index=True, use_container_width=True)
+
+    with col_fb2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button(
+                "🔄 Ajuster les poids",
+                use_container_width=True,
+                disabled=nb_feedbacks < 20,
+                help="Nécessite au minimum 20 feedbacks (converti/refusé)"
+        ):
+            with st.spinner("Calcul des poids optimaux..."):
+                result = run_feedback_loop()
+
+            if result['status'] == 'success':
+                st.success("✅ Poids ajustés avec succès !")
+                st.cache_data.clear()
+                st.rerun()
+            elif result['status'] == 'insufficient_data':
+                st.warning(f"⚠️ {result['nb_feedbacks']}/20 feedbacks minimum requis")
+            else:
+                st.info("ℹ️ Pas assez de données pour ajuster les poids")
+
+        if nb_feedbacks < 20:
+            st.caption(f"Il manque {20 - nb_feedbacks} feedback(s) pour activer l'ajustement")
 # ═══════════════════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════

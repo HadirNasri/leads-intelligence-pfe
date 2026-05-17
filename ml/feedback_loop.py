@@ -608,3 +608,216 @@ def render_feedback_analysis():
                 "⚠️ Les leads refusés ont un score similaire aux convertis "
                 "— le scoring nécessite un ajustement des poids."
             )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# AJUSTEMENT AUTOMATIQUE DES POIDS
+# ═══════════════════════════════════════════════════════════════════════════
+
+def calculer_poids_optimaux() -> dict:
+    """
+    Analyse les corrélations entre dimensions du scoring
+    et taux de conversion réels pour ajuster les poids.
+    Nécessite au moins 20 feedbacks pour être fiable.
+    """
+    df = load_feedback_data()
+
+    if len(df) < 20:
+        print(f"  ⚠️ Pas assez de feedbacks ({len(df)}/20 minimum)")
+        return {}
+
+    # Dimensions du scoring disponibles
+    dimensions = [
+        'score_besoin_digital',
+        'score_capacite_payer',
+        'score_reputation',
+        'score_joignabilite',
+        'score_secteur',
+        'score_ville',
+    ]
+
+    # Garder seulement les leads avec feedback binaire
+    df_binary = df[df['resultat'].isin(['converti', 'refuse'])].copy()
+    df_binary['label'] = (df_binary['resultat'] == 'converti').astype(int)
+
+    if len(df_binary) < 10:
+        print("  ⚠️ Pas assez de feedbacks binaires (converti/refusé)")
+        return {}
+
+    # Charger les dimensions depuis la DB
+    available_dims = []
+    try:
+        with psycopg2.connect(**DB_CONFIG) as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                ids = df_binary['lead_id'].tolist()
+                placeholders = ','.join(['%s'] * len(ids))
+                cur.execute(f"""
+                    SELECT id, {', '.join(dimensions)}
+                    FROM leads
+                    WHERE id IN ({placeholders})
+                    AND score IS NOT NULL;
+                """, ids)
+                df_dims = pd.DataFrame([dict(r) for r in cur.fetchall()])
+                available_dims = [d for d in dimensions if d in df_dims.columns]
+    except Exception as e:
+        print(f"  ❌ Erreur chargement dimensions : {e}")
+        return {}
+
+    if not available_dims or df_dims.empty:
+        return {}
+
+    # Fusionner avec labels
+    df_merged = df_binary.merge(
+        df_dims.rename(columns={'id': 'lead_id'}),
+        on='lead_id', how='inner'
+    )
+
+    if len(df_merged) < 10:
+        return {}
+
+    # Calcul des corrélations dimension → conversion
+    correlations = {}
+    for dim in available_dims:
+        if dim in df_merged.columns:
+            corr = df_merged[dim].corr(df_merged['label'])
+            correlations[dim] = abs(corr) if not pd.isna(corr) else 0
+
+    if not correlations or sum(correlations.values()) == 0:
+        return {}
+
+    # Normaliser les corrélations en poids (somme = 100)
+    total_corr = sum(correlations.values())
+    poids_optimaux = {
+        dim: round((corr / total_corr) * 100, 1)
+        for dim, corr in correlations.items()
+    }
+
+    print("\n  📊 Poids optimaux calculés :")
+    poids_defaut = {
+        'score_besoin_digital': 30,
+        'score_capacite_payer': 25,
+        'score_reputation':     15,
+        'score_joignabilite':   10,
+        'score_secteur':        10,
+        'score_ville':          10,
+    }
+    for dim, poids in poids_optimaux.items():
+        defaut = poids_defaut.get(dim, 0)
+        evolution = poids - defaut
+        signe = "+" if evolution >= 0 else ""
+        print(f"  {dim}: {defaut} → {poids} ({signe}{evolution:.1f})")
+
+    return poids_optimaux
+
+
+def sauvegarder_poids(poids: dict) -> bool:
+    """
+    Sauvegarde les nouveaux poids dans la base de données.
+    Crée la table scoring_weights si elle n'existe pas.
+    """
+    if not poids:
+        return False
+
+    try:
+        with psycopg2.connect(**DB_CONFIG) as conn:
+            with conn.cursor() as cur:
+                # Créer la table si nécessaire
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS scoring_weights (
+                        id         SERIAL PRIMARY KEY,
+                        dimension  TEXT UNIQUE NOT NULL,
+                        poids      FLOAT NOT NULL,
+                        updated_at TIMESTAMP DEFAULT NOW()
+                    );
+                """)
+                # Sauvegarder les nouveaux poids
+                for dimension, valeur in poids.items():
+                    cur.execute("""
+                        INSERT INTO scoring_weights (dimension, poids, updated_at)
+                        VALUES (%s, %s, NOW())
+                        ON CONFLICT (dimension)
+                        DO UPDATE SET
+                            poids      = EXCLUDED.poids,
+                            updated_at = NOW();
+                    """, (dimension, valeur))
+            conn.commit()
+        print("  ✅ Poids sauvegardés dans scoring_weights")
+        return True
+    except Exception as e:
+        print(f"  ❌ Erreur sauvegarde poids : {e}")
+        return False
+
+
+def charger_poids() -> dict:
+    """
+    Charge les poids depuis la DB.
+    Retourne les poids par défaut si aucun ajustement n'a été fait.
+    """
+    poids_defaut = {
+        'score_besoin_digital': 30.0,
+        'score_capacite_payer': 25.0,
+        'score_reputation':     15.0,
+        'score_joignabilite':   10.0,
+        'score_secteur':        10.0,
+        'score_ville':          10.0,
+    }
+
+    try:
+        with psycopg2.connect(**DB_CONFIG) as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT dimension, poids
+                    FROM scoring_weights
+                    ORDER BY updated_at DESC;
+                """)
+                rows = cur.fetchall()
+                if rows:
+                    return {r['dimension']: r['poids'] for r in rows}
+    except Exception:
+        pass
+
+    return poids_defaut
+
+
+def run_feedback_loop() -> dict:
+    """
+    Lance la boucle complète :
+    1. Calcule les poids optimaux depuis les feedbacks
+    2. Les sauvegarde en base
+    3. Retourne un résumé
+    """
+    print("\n" + "="*55)
+    print("  BOUCLE DE FEEDBACK — Ajustement des poids")
+    print("="*55)
+
+    df = load_feedback_data()
+    print(f"  Feedbacks disponibles : {len(df)}")
+
+    if len(df) < 20:
+        print(f"  ⚠️ Minimum 20 feedbacks requis ({len(df)} disponibles)")
+        return {"status": "insufficient_data", "nb_feedbacks": len(df)}
+
+    # Calculer et sauvegarder
+    poids = calculer_poids_optimaux()
+
+    if poids:
+        success = sauvegarder_poids(poids)
+        print("\n  ✅ Boucle de feedback terminée avec succès")
+        return {
+            "status":  "success",
+            "poids":   poids,
+            "nb_feedbacks": len(df),
+        }
+    else:
+        print("\n  ⚠️ Poids inchangés — données insuffisantes")
+        return {"status": "no_change", "nb_feedbacks": len(df)}
+
+
+# Point d'entrée standalone
+if __name__ == "__main__":
+    result = run_feedback_loop()
+    print(f"\n  Résultat : {result['status']}")
+    if result.get('poids'):
+        print("  Nouveaux poids :")
+        for dim, val in result['poids'].items():
+            print(f"    {dim}: {val}")

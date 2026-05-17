@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Leads — Leads Intelligence{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1>Tous les leads</h1>
+  <p>{{ total }} leads trouvés</p>
+</div>
+
+<!-- FILTRES -->
+<div class="table-card p-3 mb-3">
+  <form method="GET" class="row g-2 align-items-end">
+    <div class="col-md-4">
+      <input type="text" name="search" value="{{ search }}" class="form-control form-control-sm" placeholder="Rechercher un établissement...">
+    </div>
+    <div class="col-md-3">
+      <select name="secteur" class="form-select form-select-sm">
+        <option value="">Tous les secteurs</option>
+        {% for s in secteurs %}
+        <option value="{{ s.secteur or s }}" {% if secteur == (s.secteur or s) %}selected{% endif %}>
+          {{ s.secteur or s }}
+        </option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="col-md-3">
+      <select name="priorite" class="form-select form-select-sm">
+        <option value="">Toutes les priorités</option>
+        <option value="haute" {% if priorite == 'haute' %}selected{% endif %}>Haute (≥70)</option>
+        <option value="moyenne" {% if priorite == 'moyenne' %}selected{% endif %}>Moyenne (40-69)</option>
+        <option value="faible" {% if priorite == 'faible' %}selected{% endif %}>Faible (&lt;40)</option>
+      </select>
+    </div>
+    <div class="col-md-2 d-flex gap-2">
+      <button type="submit" class="btn btn-sm" style="background:#1D9E75;color:#fff;border-radius:8px;">Filtrer</button>
+      <a href="{{ url_for('leads') }}" class="btn btn-sm btn-outline-secondary" style="border-radius:8px;">Reset</a>
+    </div>
+  </form>
+</div>
+
+<!-- TABLE -->
+<div class="table-card">
+  <table class="table table-hover mb-0">
+    <thead>
+      <tr>
+        <th class="px-4 py-3">Nom</th>
+        <th class="py-3">Secteur</th>
+        <th class="py-3">Ville</th>
+        <th class="py-3">Note</th>
+        <th class="py-3">Site web</th>
+        <th class="py-3">Score</th>
+        <th class="py-3"></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for lead in leads %}
+      <tr>
+        <td class="px-4" style="font-weight:500;">{{ lead.get('nom', '—') }}</td>
+        <td>{{ lead.get('secteur', '—') }}</td>
+        <td>{{ lead.get('ville', '—') }}</td>
+        <td>
+          {% if lead.get('note_moyenne') %}
+            {{ "%.1f"|format(lead.note_moyenne) }} ★
+          {% else %}—{% endif %}
+        </td>
+        <td>
+          {% if lead.get('has_website') %}
+            <span class="badge-web-yes">Présent</span>
+          {% else %}
+            <span class="badge-web-no">Absent</span>
+          {% endif %}
+        </td>
+        <td>
+          {% set s = lead.get('score', 0) or 0 %}
+          <span class="score-pill {% if s >= 70 %}score-high{% elif s >= 40 %}score-mid{% else %}score-low{% endif %}">
+            {{ s }}
+          </span>
+        </td>
+        <td>
+          <a href="{{ url_for('lead_detail', lead_id=lead.get('id', 0)) }}"
+             style="font-size:12px;color:#1D9E75;text-decoration:none;">Voir →</a>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="text-center text-muted py-5">Aucun lead trouvé</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <!-- PAGINATION -->
+  {% if total_pages > 1 %}
+  <div class="d-flex justify-content-between align-items-center px-4 py-3" style="border-top:1px solid #E9ECEF;">
+    <span style="font-size:13px;color:#6C757D;">Page {{ page }} sur {{ total_pages }}</span>
+    <div class="d-flex gap-1">
+      {% if page > 1 %}
+      <a href="?page={{ page-1 }}&search={{ search }}&secteur={{ secteur }}&priorite={{ priorite }}"
+         class="btn btn-sm btn-outline-secondary" style="border-radius:8px;">←</a>
+      {% endif %}
+      {% for p in range([1, page-2]|max, [total_pages+1, page+3]|min) %}
+      <a href="?page={{ p }}&search={{ search }}&secteur={{ secteur }}&priorite={{ priorite }}"
+         class="btn btn-sm {% if p == page %}btn-success{% else %}btn-outline-secondary{% endif %}"
+         style="border-radius:8px;{% if p == page %}background:#1D9E75;border-color:#1D9E75;{% endif %}">{{ p }}</a>
+      {% endfor %}
+      {% if page < total_pages %}
+      <a href="?page={{ page+1 }}&search={{ search }}&secteur={{ secteur }}&priorite={{ priorite }}"
+         class="btn btn-sm btn-outline-secondary" style="border-radius:8px;">→</a>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

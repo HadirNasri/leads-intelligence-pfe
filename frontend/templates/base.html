@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Leads Intelligence{% endblock %}</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css" rel="stylesheet">
+  <style>
+    :root {
+      --primary: #1D9E75;
+      --primary-light: #E1F5EE;
+      --sidebar-width: 220px;
+    }
+    body { background: #F8F9FA; font-family: 'Segoe UI', sans-serif; }
+
+    /* SIDEBAR */
+    .sidebar {
+      width: var(--sidebar-width);
+      background: #fff;
+      border-right: 1px solid #E9ECEF;
+      height: 100vh;
+      position: fixed;
+      top: 0; left: 0;
+      display: flex;
+      flex-direction: column;
+      z-index: 100;
+    }
+    .sidebar-logo {
+      padding: 20px;
+      border-bottom: 1px solid #E9ECEF;
+      font-size: 15px;
+      font-weight: 600;
+      color: #212529;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .logo-dot {
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      background: var(--primary);
+    }
+    .sidebar-nav { padding: 12px 8px; flex: 1; }
+    .nav-item a {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 14px;
+      border-radius: 8px;
+      color: #6C757D;
+      text-decoration: none;
+      font-size: 14px;
+      transition: all 0.15s;
+      margin-bottom: 2px;
+    }
+    .nav-item a:hover { background: #F8F9FA; color: #212529; }
+    .nav-item a.active { background: var(--primary-light); color: var(--primary); font-weight: 500; }
+    .nav-item a i { font-size: 16px; width: 20px; text-align: center; }
+    .sidebar-footer {
+      padding: 16px;
+      border-top: 1px solid #E9ECEF;
+      font-size: 13px;
+      color: #6C757D;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .sidebar-footer a { color: #DC3545; text-decoration: none; font-size: 12px; }
+
+    /* MAIN */
+    .main-content {
+      margin-left: var(--sidebar-width);
+      padding: 28px;
+      min-height: 100vh;
+    }
+    .page-header { margin-bottom: 24px; }
+    .page-header h1 { font-size: 22px; font-weight: 600; color: #212529; margin: 0; }
+    .page-header p { color: #6C757D; font-size: 14px; margin: 4px 0 0; }
+
+    /* CARDS */
+    .kpi-card {
+      background: #fff;
+      border: 1px solid #E9ECEF;
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .kpi-label { font-size: 12px; color: #6C757D; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-value { font-size: 28px; font-weight: 600; color: #212529; }
+    .kpi-badge { font-size: 11px; padding: 3px 10px; border-radius: 20px; display: inline-block; margin-top: 8px; }
+
+    /* TABLE */
+    .table-card {
+      background: #fff;
+      border: 1px solid #E9ECEF;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .table-card-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid #E9ECEF;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .table-card-header h5 { margin: 0; font-size: 15px; font-weight: 600; }
+    .table th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #6C757D; font-weight: 500; border-bottom: 1px solid #E9ECEF; }
+    .table td { font-size: 13px; vertical-align: middle; color: #212529; }
+    .score-pill { padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 500; }
+    .score-high { background: #D1FAE5; color: #065F46; }
+    .score-mid { background: #FEF3C7; color: #92400E; }
+    .score-low { background: #FEE2E2; color: #991B1B; }
+    .badge-web-no { background: #FEE2E2; color: #991B1B; font-size: 11px; padding: 3px 8px; border-radius: 20px; }
+    .badge-web-yes { background: #D1FAE5; color: #065F46; font-size: 11px; padding: 3px 8px; border-radius: 20px; }
+
+    /* ALERTS */
+    .flash-msg { position: fixed; top: 16px; right: 16px; z-index: 9999; }
+  </style>
+  {% block extra_css %}{% endblock %}
+</head>
+<body>
+
+<!-- SIDEBAR -->
+<div class="sidebar">
+  <div class="sidebar-logo">
+    <div class="logo-dot"></div>
+    Leads Intelligence
+  </div>
+  <nav class="sidebar-nav">
+    <ul class="nav flex-column nav-item">
+      <li class="nav-item">
+        <a href="{{ url_for('dashboard') }}" class="{% if request.endpoint == 'dashboard' %}active{% endif %}">
+          <i class="bi bi-speedometer2"></i> Dashboard
+        </a>
+      </li>
+      <li class="nav-item">
+        <a href="{{ url_for('leads') }}" class="{% if request.endpoint == 'leads' %}active{% endif %}">
+          <i class="bi bi-people"></i> Leads
+        </a>
+      </li>
+    </ul>
+  </nav>
+  <div class="sidebar-footer">
+    <span><i class="bi bi-person-circle me-1"></i>{{ username }}</span>
+    <a href="{{ url_for('logout') }}"><i class="bi bi-box-arrow-right"></i> Déconnexion</a>
+  </div>
+</div>
+
+<!-- MAIN -->
+<div class="main-content">
+  {% block content %}{% endblock %}
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+{% block extra_js %}{% endblock %}
+</body>
+</html>
